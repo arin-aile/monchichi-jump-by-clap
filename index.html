@@ -1,0 +1,475 @@
+
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Monchhichi Clap Jump</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/speech-commands@0.4.0/dist/speech-commands.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/p5@2.0.5/lib/p5.min.js"></script>
+
+  <style>
+    body {
+      margin: 0;
+      padding: 20px;
+      background: white;
+      color: black;
+      font-family: Arial, sans-serif;
+    }
+
+    #startBtn {
+      margin: 10px 0;
+      padding: 8px 16px;
+      cursor: pointer;
+    }
+
+    #startBtn:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    #status {
+      margin: 8px 0;
+      font-size: 14px;
+    }
+
+    #canvas-container canvas {
+      display: block;
+      max-width: 100%;
+      height: auto;
+    }
+
+    #label-container {
+      margin-top: 10px;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+  </style>
+</head>
+
+<body>
+
+  <div>Monchhichi Clap Jump 👏</div>
+  <button id="startBtn" disabled>Start</button>
+  <div id="status">이미지 로딩 중...</div>
+  <div id="canvas-container"></div>
+  <div id="label-container"></div>
+
+  <script>
+
+    // =====================================
+    // 1. 기본 설정
+    // =====================================
+
+    const MODEL_URL =
+      "https://teachablemachine.withgoogle.com/models/P1PIBfjys/";
+
+    const THRESHOLD = 0.6;
+    const JUMP_COOLDOWN = 350;
+
+    let recognizer = null;
+    let classLabels = [];
+    let scores = [];
+    let listening = false;
+
+    let clapActive = false;
+    let lastJumpTime = 0;
+
+    const startBtn = document.getElementById("startBtn");
+    const statusEl = document.getElementById("status");
+    const labelContainer = document.getElementById("label-container");
+
+
+    // =====================================
+    // 2. 이미지 설정
+    // =====================================
+
+    let standImg = null;
+    let jumpImg = null;
+    let imagesReady = false;
+    let imageLoadError = false;
+
+    // 원본 이미지 비율 유지
+    const STAND_HEIGHT = 175;
+    const JUMP_WIDTH = 190;
+
+
+    // =====================================
+    // 3. 물리 설정
+    // =====================================
+
+    const CANVAS_WIDTH = 600;
+    const CANVAS_HEIGHT = 400;
+
+    const GRAVITY = 0.6;
+    const BOUNCE = -0.8;
+
+    const GROUND_Y = CANVAS_HEIGHT - 15;
+
+    let characterY = GROUND_Y;
+    let velocityY = 0;
+    let isGrounded = true;
+
+
+    // =====================================
+    // 4. 클래스 이름 확인
+    // =====================================
+
+    function isClapLabel(name) {
+      const label = String(name || "").toLowerCase();
+
+      return label.includes("clap") ||
+             label.includes("박수");
+    }
+
+
+    // =====================================
+    // 5. p5.js 캔버스
+    // =====================================
+
+    new p5(function(p) {
+
+      // p5.js 2.x: async setup에서 이미지 로딩
+      p.setup = async function() {
+
+        const canvas = p.createCanvas(
+          CANVAS_WIDTH,
+          CANVAS_HEIGHT
+        );
+
+        canvas.parent("canvas-container");
+
+        p.imageMode(p.CORNER);
+        p.textFont("sans-serif");
+
+        try {
+
+          // 두 이미지가 모두 로딩될 때까지 기다림
+          [standImg, jumpImg] = await Promise.all([
+            p.loadImage("stand.png"),
+            p.loadImage("jump.png")
+          ]);
+
+          imagesReady = true;
+
+          console.log("이미지 로딩 성공");
+          console.log("Stand:", standImg.width, standImg.height);
+          console.log("Jump:", jumpImg.width, jumpImg.height);
+
+          statusEl.textContent =
+            "이미지 준비 완료! Start를 눌러주세요.";
+
+          startBtn.disabled = false;
+
+        } catch (error) {
+
+          console.error("이미지 로딩 오류:", error);
+          imageLoadError = true;
+
+          statusEl.textContent =
+            "이미지 로딩 실패: 파일 이름과 위치를 확인해주세요.";
+        }
+      };
+
+
+      // =====================================
+      // 6. 매 프레임 그리기
+      // =====================================
+
+      p.draw = function() {
+
+        p.background(255);
+
+        // 이미지가 없으면 그리지 않음
+        if (!imagesReady) {
+
+          p.fill(0);
+          p.textAlign(p.CENTER);
+          p.textSize(14);
+
+          p.text(
+            imageLoadError ? "이미지 로딩 실패" : "Loading images...",
+            p.width / 2,
+            p.height / 2
+          );
+
+          return;
+        }
+
+
+        // ---------------------------------
+        // 중력 및 충돌 처리
+        // ---------------------------------
+
+        if (!isGrounded) {
+
+          velocityY += GRAVITY;
+          characterY += velocityY;
+
+          // 바닥에 닿았을 때
+          if (characterY >= GROUND_Y) {
+
+            characterY = GROUND_Y;
+
+            if (velocityY > 2.5) {
+
+              // 바닥에서 튕김
+              velocityY *= BOUNCE;
+
+            } else {
+
+              // 완전히 착지
+              velocityY = 0;
+              isGrounded = true;
+            }
+          }
+        }
+
+
+        // ---------------------------------
+        // 몬치치 이미지 그리기
+        // ---------------------------------
+
+        if (isGrounded) {
+
+          // 착지 상태: stand.png
+
+          const w =
+            STAND_HEIGHT *
+            (standImg.width / standImg.height);
+
+          p.image(
+            standImg,
+            p.width / 2 - w / 2,
+            characterY - STAND_HEIGHT,
+            w,
+            STAND_HEIGHT
+          );
+
+        } else {
+
+          // 공중 상태: jump.png
+
+          const h =
+            JUMP_WIDTH *
+            (jumpImg.height / jumpImg.width);
+
+          p.image(
+            jumpImg,
+            p.width / 2 - JUMP_WIDTH / 2,
+            characterY - h,
+            JUMP_WIDTH,
+            h
+          );
+        }
+
+
+        // ---------------------------------
+        // 상단 Clap 확률 표시
+        // ---------------------------------
+
+        const idx =
+          classLabels.findIndex(isClapLabel);
+
+        if (idx >= 0 && scores.length > idx) {
+
+          p.fill(0);
+          p.noStroke();
+          p.textAlign(p.CENTER);
+          p.textSize(16);
+
+          p.text(
+            "clap: " + Number(scores[idx]).toFixed(2),
+            p.width / 2,
+            25
+          );
+        }
+      };
+
+    }, "canvas-container");
+
+
+    // =====================================
+    // 7. 점프 함수
+    // =====================================
+
+    function jumpCharacter(probability) {
+
+      // 0.6~1.0 확률을 8~18 점프 속도로 변환
+      const normalized = Math.max(
+        0,
+        Math.min(
+          1,
+          (probability - THRESHOLD) /
+          (1 - THRESHOLD)
+        )
+      );
+
+      const intensity =
+        8 + normalized * 10;
+
+      velocityY = -intensity;
+      isGrounded = false;
+    }
+
+
+    // =====================================
+    // 8. Teachable Machine 모델 로딩
+    // =====================================
+
+    async function loadRecognizer() {
+
+      const checkpointURL =
+        MODEL_URL + "model.json";
+
+      const metadataURL =
+        MODEL_URL + "metadata.json";
+
+      const rec = speechCommands.create(
+        "BROWSER_FFT",
+        undefined,
+        checkpointURL,
+        metadataURL
+      );
+
+      await rec.ensureModelLoaded();
+
+      return rec;
+    }
+
+
+    // =====================================
+    // 9. 오디오 인식 결과
+    // =====================================
+
+    function handlePrediction(result) {
+
+      scores = Array.from(result.scores);
+
+      // 클래스별 확률 표시
+      for (let i = 0; i < classLabels.length; i++) {
+
+        labelContainer.children[i].textContent =
+          classLabels[i] + ": " +
+          Number(scores[i]).toFixed(2);
+      }
+
+      const clapIndex =
+        classLabels.findIndex(isClapLabel);
+
+      if (clapIndex === -1) return;
+
+      const probability =
+        Number(scores[clapIndex]);
+
+      const now = Date.now();
+      const isClap = probability >= THRESHOLD;
+
+      // 새로운 박수 감지 시 점프
+      if (
+        isClap &&
+        !clapActive &&
+        now - lastJumpTime > JUMP_COOLDOWN
+      ) {
+
+        jumpCharacter(probability);
+        lastJumpTime = now;
+      }
+
+      // 박수가 끝나면 다음 박수 준비
+      if (probability < THRESHOLD * 0.6) {
+        clapActive = false;
+      }
+
+      if (isClap) {
+        clapActive = true;
+      }
+    }
+
+
+    // =====================================
+    // 10. 시작 버튼
+    // =====================================
+
+    async function startApp() {
+
+      if (listening || !imagesReady) return;
+
+      listening = true;
+      startBtn.disabled = true;
+
+      statusEl.textContent = "모델 로딩 중...";
+
+      try {
+
+        recognizer = await loadRecognizer();
+
+        classLabels = recognizer.wordLabels();
+
+        console.log("인식 클래스:", classLabels);
+
+        const clapIndex =
+          classLabels.findIndex(isClapLabel);
+
+        if (clapIndex === -1) {
+
+          throw new Error(
+            "Clap 클래스를 찾을 수 없습니다: " +
+            classLabels.join(", ")
+          );
+        }
+
+        labelContainer.innerHTML = "";
+
+        for (let i = 0; i < classLabels.length; i++) {
+
+          labelContainer.appendChild(
+            document.createElement("div")
+          );
+        }
+
+        statusEl.textContent =
+          "마이크 권한을 허용해주세요.";
+
+        await recognizer.listen(
+          handlePrediction,
+          {
+            probabilityThreshold: 0,
+            invokeCallbackOnNoiseAndUnknown: true,
+            overlapFactor: 0.5,
+            includeSpectrogram: false
+          }
+        );
+
+        statusEl.textContent =
+          "🎤 인식 중! 박수를 쳐보세요.";
+
+        startBtn.textContent = "Listening...";
+
+      } catch (error) {
+
+        console.error(error);
+
+        statusEl.textContent =
+          "오류: " + error.message;
+
+        startBtn.disabled = false;
+        startBtn.textContent = "Retry";
+
+        listening = false;
+      }
+    }
+
+
+    // =====================================
+    // 11. 버튼 연결
+    // =====================================
+
+    startBtn.addEventListener("click", startApp);
+
+  </script>
+
+</body>
+</html>
